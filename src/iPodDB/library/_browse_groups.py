@@ -168,6 +168,8 @@ def album_values(members: Sequence[Track]) -> AlbumValues:
         first.season_number,
         3
         if any(t.media_kind is MediaKind.PODCAST or t.metadata.podcast for t in members)
+        else 4
+        if any(t.media_kind is MediaKind.TV_SHOW for t in members)
         else 2,
     )
 

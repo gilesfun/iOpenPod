@@ -299,9 +299,24 @@ def retain_database(
                 for row in fresh_rows:
                     identity = tuple(row[key] for key in keys)
                     # Native chapter/lyrics changes take precedence. Store/rental
-                    # defaults must never erase an existing account or rental.
+                    # defaults must never erase an existing account or rental,
+                    # though non-purchased TV Show release dates stay current.
                     if table in {"chapter", "lyrics"} or identity not in merged:
                         merged[identity] = {**merged.get(identity, {}), **row}
+                    elif (
+                        table == "store_info"
+                        and not merged[identity].get("store_item_id")
+                        and not merged[identity].get("account_id")
+                    ):
+                        merged[identity] = {
+                            **merged[identity],
+                            "store_kind": row.get(
+                                "store_kind", merged[identity].get("store_kind")
+                            ),
+                            "date_released": row.get(
+                                "date_released", merged[identity].get("date_released")
+                            ),
+                        }
                 rows = list(merged.values())
             else:
                 rows = []

@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from iPodDB.library.writing import WriteChecksum
 
 
-type _AlbumKey = tuple[str, str, str, str]
+type _AlbumKey = tuple[str, str, str, int, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,10 +180,15 @@ def _allocate_pids(
 
 
 def _album_key(track: Track) -> _AlbumKey:
+    show = track.show.strip()
+    artist = track.album_artist.strip() or track.artist.strip()
+    if track.media_kind is MediaKind.TV_SHOW and show:
+        return (show, artist, show, track.season_number, "tv_show")
     return (
         track.album.strip(),
-        track.album_artist.strip() or track.artist.strip(),
-        track.show.strip(),
+        artist,
+        show,
+        0,
         "album",
     )
 
@@ -252,6 +257,7 @@ def _group_tracks_by_album(
                 track.album,
                 track.album_artist.strip() or track.artist.strip(),
                 feed,
+                0,
                 "podcast",
             ),
         )
@@ -465,8 +471,11 @@ def _build_sqlite_databases(
     album_names = {key: _album_name_for_sorting(key[0]) for key in album_groups}
     album_name_ranks = _album_name_ranks(set(album_names.values()))
     track_album_sort_names = {
-        track.track_id: track.metadata.sort_album
-        or _album_name_for_sorting(track.album)
+        track.track_id: (
+            track.metadata.sort_show or _album_name_for_sorting(track.show.strip())
+            if track.media_kind is MediaKind.TV_SHOW and track.show.strip()
+            else track.metadata.sort_album or _album_name_for_sorting(track.album)
+        )
         for track in snapshot.tracks
     }
     album_sort_ranks = _album_name_ranks(set(track_album_sort_names.values()))
@@ -519,7 +528,11 @@ def _build_sqlite_databases(
             100,?,?,0,0,?)""",
             (
                 _s64(album_pid),
-                3 if album_key[-1] == "podcast" else 2,
+                4
+                if album_key[-1] == "tv_show"
+                else 3
+                if album_key[-1] == "podcast"
+                else 2,
                 int(artwork_track is not None),
                 _s64(_track_pid(artwork_track)) if artwork_track is not None else 0,
                 artist_ids.get(album_key[1], 0),
@@ -698,8 +711,19 @@ def _build_sqlite_databases(
                     metadata.track_keywords,
                 ),
             )
-        # Original leaves store_info empty. Dates alone do not describe a complete
-        # Store record; release dates already belong to item and podcast_info.
+        # Music tracks leave store_info empty (ADR-0147), but Apple iTunes
+        # populates store_info (store_kind=10, date_released) for TV Shows so
+        # Nano 7G firmware displays release dates and episode metadata.
+        if (media_kind & MEDIA_TYPE_TV_SHOW) and metadata.release_date:
+            library.execute(
+                """INSERT INTO store_info (
+                  item_pid,store_kind,date_purchased,date_released,account_id,
+                  key_versions,key_platform_id,key_id,key_id2,store_item_id,
+                  artist_id,composer_id,genre_id,playlist_id,storefront_id,
+                  store_link_id,relevance,popularity,xid,flavor)
+                  VALUES (?,10,0,?,0,0,0,0,0,0,0,0,0,0,0,0,NULL,NULL,NULL,NULL)""",
+                (_s64(pid), _core_data(metadata.release_date)),
+            )
         locations.execute(
             "INSERT INTO location VALUES (?,0,1,?,?,?,?,?,?,NULL,NULL,NULL,NULL)",
             (
