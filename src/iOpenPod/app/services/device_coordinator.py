@@ -148,11 +148,15 @@ from iOpenPod.app.smart_playlist_preview import (
     refresh_smart_playlists,
 )
 from iPodDB.library import (
+    ArtworkAsset,
+    ArtworkPixels,
     IPodLibrary,
+    LibrarySnapshot,
     PhotoPixelFormat,
     PhotoRepresentationKind,
     PhotoThumbnailFormat,
     PlaylistKind,
+    TimedArtworkAsset,
     resolve_phase_playlist,
 )
 from iPodDB.library.genius import (
@@ -2446,11 +2450,22 @@ class DeviceCoordinator:
                         if e.container_id in known_mix_ids
                     ),
                 )
+                collage_tiles = self._collect_mix_collage_tiles(
+                    active=active,
+                    expected=expected,
+                    source=source,
+                    snapshot=snapshot,
+                    request=request,
+                    genius_update=genius_update,
+                    mix_ids=tuple(e.container_id for e in after.entries),
+                    tile_px=max(1, target.genius_mix_artwork_format.width // 2),
+                )
                 mix_covers = mix_artwork_updates(
                     before,
                     after,
                     render_cover=self._mix_cover_renderer,
                     size=target.genius_mix_artwork_format.width,
+                    collage_tiles=collage_tiles,
                 )
                 if mix_covers:
                     ownership = capture_mix_ownership(
@@ -4043,6 +4058,119 @@ class DeviceCoordinator:
             )
             for detail in details
         )
+
+    def _collect_mix_collage_tiles(
+        self,
+        *,
+        active: _ActiveConnection,
+        expected: ActiveIPod,
+        source: IPodLibrary,
+        snapshot: LibrarySnapshot,
+        request: LibraryPreparationRequest,
+        genius_update: GeniusUpdate | None,
+        mix_ids: tuple[int, ...],
+        tile_px: int,
+    ) -> dict[int, tuple[ArtworkPixels, ...]]:
+        """Collect up to four distinct album covers per Genius Mix for 2x2 artwork."""
+        if not mix_ids:
+            return {}
+        mix_tracks: dict[int, tuple[int, ...]] = {
+            collection.native_playlist_id: collection.track_ids
+            for collection in expected.genius.collections
+            if collection.kind is GeniusCollectionKind.MIX
+            and collection.native_playlist_id is not None
+        }
+        if genius_update is not None:
+            if genius_update.mixes is not None:
+                for mix in genius_update.mixes:
+                    mix_tracks[mix.container_id] = mix.track_ids
+            for mix in genius_update.mix_additions:
+                mix_tracks[mix.container_id] = mix.track_ids
+
+        draft_artwork: dict[int, ArtworkPixels] = {}
+        for asset in request.artwork:
+            if isinstance(asset, ArtworkAsset):
+                draft_artwork[asset.artwork_id] = asset.pixels
+            elif isinstance(asset, TimedArtworkAsset):
+                zero_frame = next(
+                    (
+                        frame.source
+                        for frame in asset.frames
+                        if frame.display_time_ms == 0
+                        and isinstance(frame.source, ArtworkPixels)
+                    ),
+                    None,
+                )
+                first_frame = zero_frame or next(
+                    (
+                        frame.source
+                        for frame in asset.frames
+                        if isinstance(frame.source, ArtworkPixels)
+                    ),
+                    None,
+                )
+                if first_frame is not None:
+                    draft_artwork[asset.artwork_id] = first_frame
+
+        tracks_by_id = {track.track_id: track for track in snapshot.tracks}
+        read_formats = application_artwork_read_formats(expected.profile)
+        decoded_cache: dict[int, ArtworkPixels | None] = {}
+
+        def resolve_pixels(artwork_id: int) -> ArtworkPixels | None:
+            if artwork_id in decoded_cache:
+                return decoded_cache[artwork_id]
+            if artwork_id in draft_artwork:
+                decoded_cache[artwork_id] = draft_artwork[artwork_id]
+                return draft_artwork[artwork_id]
+            pixels: ArtworkPixels | None = None
+            try:
+                read = source.artwork_read(artwork_id, read_formats, tile_px)
+                if read is not None and 0 < read.length <= _ARTWORK_PAYLOAD_LIMIT:
+                    path = DevicePath(read.relative_path)
+                    if path.is_relative_to(_ARTWORK_DIRECTORY):
+                        payload = self._read_ithmb_payload(
+                            active,
+                            path,
+                            offset=read.offset,
+                            length=read.length,
+                        )
+                        pixels = read.decode(payload)
+            except (StorageError, ValueError):
+                pixels = None
+            decoded_cache[artwork_id] = pixels
+            return pixels
+
+        result: dict[int, tuple[ArtworkPixels, ...]] = {}
+        for mix_id in mix_ids:
+            tiles: list[ArtworkPixels] = []
+            seen_artwork: set[int] = set()
+            seen_albums: set[tuple[str, str]] = set()
+            for track_id in mix_tracks.get(mix_id, ()):
+                track = tracks_by_id.get(track_id)
+                if track is None or not track.artwork_id:
+                    continue
+                if track.artwork_id in seen_artwork:
+                    continue
+                album_name = track.album.strip().casefold()
+                album_key = (
+                    track.album_artist.strip().casefold()
+                    or track.artist.strip().casefold(),
+                    album_name,
+                )
+                if album_name and album_key in seen_albums:
+                    continue
+                pixels = resolve_pixels(track.artwork_id)
+                if pixels is None:
+                    continue
+                seen_artwork.add(track.artwork_id)
+                if album_name:
+                    seen_albums.add(album_key)
+                tiles.append(pixels)
+                if len(tiles) == 4:
+                    break
+            if tiles:
+                result[mix_id] = tuple(tiles)
+        return result
 
     def artwork_display_times(self, artwork_id: int) -> tuple[int, ...]:
         """Expose retained time-group metadata without opening any device file."""

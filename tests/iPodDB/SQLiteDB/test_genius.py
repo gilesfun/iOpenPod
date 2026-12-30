@@ -903,3 +903,124 @@ def test_incoherent_authoring_is_rejected(invalid: SQLiteGeniusUpdate) -> None:
             checksum=WriteChecksum.NONE,
             genius_update=invalid,
         )
+
+
+def test_genius_mix_description_populates_and_backfills_representative_artists() -> (
+    None
+):
+    base = sample_snapshot()
+    t0 = base.tracks[0]
+    assert t0.ipod is not None
+    snapshot = replace(
+        base,
+        tracks=(
+            replace(
+                t0,
+                track_id=1,
+                title="A1",
+                artist="Arcade Fire",
+                album_artist="Arcade Fire",
+                album="Neon Bible",
+                ipod=replace(t0.ipod, db_track_id=101),
+            ),
+            replace(
+                t0,
+                track_id=2,
+                title="A2",
+                artist="Arcade Fire",
+                album_artist="Arcade Fire",
+                album="Suburbs",
+                ipod=replace(t0.ipod, db_track_id=102),
+            ),
+            replace(
+                t0,
+                track_id=3,
+                title="B1",
+                artist="Billie Eilish",
+                album_artist="Billie Eilish",
+                album="WWAFA",
+                ipod=replace(t0.ipod, db_track_id=103),
+            ),
+            replace(
+                t0,
+                track_id=4,
+                title="C1",
+                artist="Bright Eyes",
+                album_artist="Bright Eyes",
+                album="Lifted",
+                ipod=replace(t0.ipod, db_track_id=104),
+            ),
+            replace(
+                t0,
+                track_id=5,
+                title="D1",
+                artist="AWOLNATION",
+                album_artist="AWOLNATION",
+                album="Angel Miners",
+                ipod=replace(t0.ipod, db_track_id=105),
+            ),
+        ),
+    )
+    data = GeniusData(
+        _data().configs,
+        tuple(
+            GeniusMetadataRow(2000 + i, 2, GeniusMetadata((0,))) for i in range(1, 6)
+        ),
+        tuple(
+            GeniusSimilaritiesRow(2000 + i, 2, GeniusSimilarities(()))
+            for i in range(1, 6)
+        ),
+    )
+    authored = build_sqlite_databases(
+        snapshot,
+        database_id=42,
+        checksum=WriteChecksum.NONE,
+        genius_update=SQLiteGeniusUpdate(
+            data,
+            tuple(SQLiteGeniusTrack(i, 2000 + i) for i in range(1, 6)),
+            mixes=(SQLiteGeniusMix(7001, "Alt Mix", (3, 1, 4, 2, 5)),),
+        ),
+    )
+    assert sqlite_rows(
+        authored.library,
+        "SELECT name,description FROM container WHERE distinguished_kind=32",
+    ) == (("Alt Mix", "Arcade Fire, Billie Eilish, Bright Eyes"),)
+
+    def _with_sql(library_bytes: bytes, statement: str) -> bytes:
+        conn = sqlite3.connect(":memory:")
+        conn.deserialize(library_bytes)
+        conn.execute(statement)
+        conn.commit()
+        data_bytes = conn.serialize()
+        conn.close()
+        return data_bytes
+
+    cleared_library = _with_sql(
+        authored.library,
+        "UPDATE container SET description=NULL WHERE pid=7001",
+    )
+    backfilled = build_sqlite_databases(
+        snapshot,
+        database_id=42,
+        checksum=WriteChecksum.NONE,
+        retained=_sources(replace(authored, library=cleared_library)),
+    )
+    assert sqlite_rows(
+        backfilled.library,
+        "SELECT name,description FROM container WHERE distinguished_kind=32",
+    ) == (("Alt Mix", "Arcade Fire, Billie Eilish, Bright Eyes"),)
+
+    custom_library = _with_sql(
+        authored.library,
+        "UPDATE container SET description='Custom Artists' WHERE pid=7001",
+    )
+    preserved = build_sqlite_databases(
+        snapshot,
+        database_id=42,
+        checksum=WriteChecksum.NONE,
+        retained=_sources(replace(authored, library=custom_library)),
+    )
+    assert sqlite_rows(
+        preserved.library,
+        "SELECT name,description FROM container WHERE distinguished_kind=32",
+    ) == (("Alt Mix", "Custom Artists"),)

@@ -10,6 +10,8 @@ import sqlite3
 from collections import defaultdict
 from typing import cast
 
+from iPodDB.SQLiteDB.browse import complete_retained_browse_metadata
+
 type SQLValue = int | float | str | bytes | None
 type Row = dict[str, SQLValue]
 
@@ -345,6 +347,8 @@ def retain_database(
                     }
                     rows.append({**old, **owned})
             _replace_rows(retained, table, rows, column_names)
+        if artifact == "Library.itdb":
+            complete_retained_browse_metadata(retained)
         retained.commit()
         return retained
     except Exception:

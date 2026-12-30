@@ -10,6 +10,7 @@ from device_registry import (
     parse_sysinfo_extended,
 )
 from iOpenPod.app.genius_mix_artwork import (
+    compose_mix_collage,
     mix_artwork_format,
     mix_artwork_updates,
 )
@@ -78,3 +79,59 @@ def test_missing_renderer_is_explicit_only_when_pixels_are_needed() -> None:
         mix_artwork_updates(MixState(), owned, render_cover=None)
     removed = mix_artwork_updates(owned, MixState(), render_cover=None)
     assert [(u.mix_id, u.pixels) for u in removed] == [(900, None)]
+
+
+def _solid_tile(rgb: tuple[int, int, int], size: int = 16) -> ArtworkPixels:
+    return ArtworkPixels(size, size, bytes(rgb) * (size * size))
+
+
+def _pixel_at(pixels: ArtworkPixels, x: int, y: int) -> tuple[int, int, int]:
+    offset = (y * pixels.width + x) * 3
+    return (
+        pixels.rgb888[offset],
+        pixels.rgb888[offset + 1],
+        pixels.rgb888[offset + 2],
+    )
+
+
+def test_compose_mix_collage_places_four_quadrants() -> None:
+    red = _solid_tile((220, 20, 20))
+    green = _solid_tile((20, 220, 20))
+    blue = _solid_tile((20, 20, 220))
+    yellow = _solid_tile((220, 220, 20))
+
+    collage = compose_mix_collage((red, green, blue, yellow), 240)
+    assert (collage.width, collage.height) == (240, 240)
+    assert _pixel_at(collage, 30, 30) == (220, 20, 20)
+    assert _pixel_at(collage, 180, 30) == (20, 220, 20)
+    assert _pixel_at(collage, 30, 180) == (20, 20, 220)
+    assert _pixel_at(collage, 180, 180) == (220, 220, 20)
+
+    two_tile = compose_mix_collage((red, blue), 240)
+    assert _pixel_at(two_tile, 30, 30) == (220, 20, 20)
+    assert _pixel_at(two_tile, 180, 30) == (20, 20, 220)
+    assert _pixel_at(two_tile, 30, 180) == (20, 20, 220)
+    assert _pixel_at(two_tile, 180, 180) == (220, 20, 20)
+
+
+def test_mix_artwork_updates_prefers_collage_and_falls_back_to_renderer() -> None:
+    fallback = _solid_tile((10, 10, 10), size=240)
+    calls: list[tuple[str, int]] = []
+
+    def render(key: str, size: int) -> ArtworkPixels:
+        calls.append((key, size))
+        return fallback
+
+    after = MixState((ManagedMix(901, "pop"), ManagedMix(902, "jazz")))
+    updates = mix_artwork_updates(
+        MixState(),
+        after,
+        render_cover=render,
+        size=240,
+        collage_tiles={901: (_solid_tile((200, 50, 50)),)},
+    )
+    assert [u.mix_id for u in updates] == [901, 902]
+    assert updates[0].pixels is not None
+    assert _pixel_at(updates[0].pixels, 60, 60) == (200, 50, 50)
+    assert updates[1].pixels is fallback
+    assert calls == [("jazz", 240)]

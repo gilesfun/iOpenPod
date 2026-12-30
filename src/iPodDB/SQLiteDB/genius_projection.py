@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -17,7 +18,7 @@ from iPodDB.SQLiteDB.genius import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from iPodDB.SQLiteDB.inputs import SQLiteGeniusUpdate, SQLiteSource
 
@@ -159,6 +160,31 @@ def genius_mix_ids(
         return (existing - frozenset(removals)) | frozenset(added)
 
 
+def _mix_description(
+    item_artists: Mapping[int, str],
+    member_pids: Iterable[int],
+    *,
+    limit: int = 3,
+) -> str | None:
+    """Summarize up to ``limit`` representative artists for the iPod Mix subtitle."""
+    counts: Counter[str] = Counter()
+    display: dict[str, str] = {}
+    order: list[str] = []
+    for item_pid in member_pids:
+        artist = item_artists.get(item_pid, "").strip()
+        if not artist:
+            continue
+        key = artist.casefold()
+        if key not in display:
+            display[key] = artist
+            order.append(key)
+        counts[key] += 1
+    if not order:
+        return None
+    ranked = sorted(order, key=lambda key: (-counts[key], order.index(key)))
+    return ", ".join(display[key] for key in ranked[:limit])
+
+
 def project_genius_mixes(
     library: sqlite3.Connection,
     dynamic: sqlite3.Connection,
@@ -172,6 +198,13 @@ def project_genius_mixes(
     containers: list[int] = []
     membership: list[tuple[int, int, int]] = []
     library_pids = frozenset(pids.values())
+    item_artists: dict[int, str] = {
+        int(row[0]): str(row[1])
+        for row in library.execute(
+            "SELECT pid,COALESCE(NULLIF(artist,''),album_artist) FROM item"
+        )
+        if row[1]
+    }
     if update is not None:
         validate_genius_update(update, pids)
     if update is not None and update.mixes is not None:
@@ -188,6 +221,8 @@ def project_genius_mixes(
                 }
         for order, mix in enumerate(update.mixes):
             pid = _s64(mix.container_id)
+            member_pids = tuple(_s64(pids[track_id]) for track_id in mix.track_ids)
+            computed_description = _mix_description(item_artists, member_pids)
             if pid in existing:
                 old = existing[pid]
                 columns = tuple(
@@ -195,10 +230,21 @@ def project_genius_mixes(
                     for row in library.execute("PRAGMA table_info(container)")
                     if row[1] in old
                 )
+                existing_desc = old.get("description")
+                description = (
+                    existing_desc
+                    if isinstance(existing_desc, str) and existing_desc.strip()
+                    else computed_description
+                )
                 library.execute(
                     f"INSERT INTO container ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
                     tuple(
-                        mix.name if name == "name" else old[name] for name in columns
+                        mix.name
+                        if name == "name"
+                        else description
+                        if name == "description"
+                        else old[name]
+                        for name in columns
                     ),
                 )
             else:
@@ -206,11 +252,11 @@ def project_genius_mixes(
                 # connected nano 7G experiment; retained Mix values stay owned
                 # by their source unless an explicit input changes them.
                 library.execute(
-                    "INSERT INTO container (pid,distinguished_kind,date_created,date_modified,name,name_order,parent_pid,media_kinds,workout_template_id,is_hidden,smart_is_folder,smart_is_genius,smart_is_dynamic,smart_is_filtered,smart_limit_kind,smart_limit_value) VALUES (?,32,0,0,?,?,0,1,0,0,0,1,1,1,2,25)",
-                    (pid, mix.name, 800 + 100 * order),
+                    "INSERT INTO container (pid,distinguished_kind,date_created,date_modified,name,name_order,parent_pid,media_kinds,workout_template_id,is_hidden,smart_is_folder,smart_is_genius,smart_is_dynamic,smart_is_filtered,smart_limit_kind,smart_limit_value,description) VALUES (?,32,0,0,?,?,0,1,0,0,0,1,1,1,2,25,?)",
+                    (pid, mix.name, 800 + 100 * order, computed_description),
                 )
-            for position, track_id in enumerate(mix.track_ids):
-                member = (_s64(pids[track_id]), pid, position)
+            for position, item_pid in enumerate(member_pids):
+                member = (item_pid, pid, position)
                 membership.append(member)
                 library.execute(
                     "INSERT INTO item_to_container VALUES (?,?,?,0)", member
@@ -264,30 +310,53 @@ def project_genius_mixes(
                         )
                     ):
                         continue
+                    surviving = tuple(
+                        (item, position, shuffle)
+                        for item, position, shuffle in members
+                        if item in live
+                    )
                     available = frozenset(row.keys())
-                    supplied = tuple(name for name in names if name in available)
+                    existing_desc = (
+                        row["description"] if "description" in available else None
+                    )
+                    description = (
+                        existing_desc
+                        if isinstance(existing_desc, str) and existing_desc.strip()
+                        else _mix_description(
+                            item_artists, (item for item, _, _ in surviving)
+                        )
+                    )
+                    supplied = tuple(
+                        name
+                        for name in names
+                        if name in available or name == "description"
+                    )
                     library.execute(
                         f"INSERT INTO container ({','.join(supplied)}) VALUES ({','.join('?' for _ in supplied)})",
-                        tuple(row[name] for name in supplied),
+                        tuple(
+                            description if name == "description" else row[name]
+                            for name in supplied
+                        ),
                     )
                     pid = int(row["pid"])
                     containers.append(_u64(pid))
-                    for item, position, shuffle in members:
-                        if item in live:
-                            membership.append((item, pid, position))
-                            library.execute(
-                                "INSERT INTO item_to_container VALUES (?,?,?,?)",
-                                (item, pid, position, shuffle),
-                            )
+                    for item, position, shuffle in surviving:
+                        membership.append((item, pid, position))
+                        library.execute(
+                            "INSERT INTO item_to_container VALUES (?,?,?,?)",
+                            (item, pid, position, shuffle),
+                        )
         if update is not None:
             for order, mix in enumerate(update.mix_additions, start=len(containers)):
                 pid = _s64(mix.container_id)
+                member_pids = tuple(_s64(pids[track_id]) for track_id in mix.track_ids)
+                computed_description = _mix_description(item_artists, member_pids)
                 library.execute(
-                    "INSERT INTO container (pid,distinguished_kind,date_created,date_modified,name,name_order,parent_pid,media_kinds,workout_template_id,is_hidden,smart_is_folder,smart_is_genius,smart_is_dynamic,smart_is_filtered,smart_limit_kind,smart_limit_value) VALUES (?,32,0,0,?,?,0,1,0,0,0,1,1,1,2,25)",
-                    (pid, mix.name, 800 + 100 * order),
+                    "INSERT INTO container (pid,distinguished_kind,date_created,date_modified,name,name_order,parent_pid,media_kinds,workout_template_id,is_hidden,smart_is_folder,smart_is_genius,smart_is_dynamic,smart_is_filtered,smart_limit_kind,smart_limit_value,description) VALUES (?,32,0,0,?,?,0,1,0,0,0,1,1,1,2,25,?)",
+                    (pid, mix.name, 800 + 100 * order, computed_description),
                 )
-                for position, track_id in enumerate(mix.track_ids):
-                    member = (_s64(pids[track_id]), pid, position)
+                for position, item_pid in enumerate(member_pids):
+                    member = (item_pid, pid, position)
                     membership.append(member)
                     library.execute(
                         "INSERT INTO item_to_container VALUES (?,?,?,0)", member

@@ -335,3 +335,105 @@ def test_video_file_facts_survive_metadata_edits_but_not_media_replacement() -> 
         sqlite_value(replaced.library, "SELECT audio_language FROM video_info") is None
     )
     assert sqlite_rows(replaced.library, "SELECT * FROM video_characteristics") == ()
+
+
+def test_retained_nano7_browse_columns_are_recomputed() -> None:
+    base = sample_snapshot()
+    t0 = base.tracks[0]
+    assert t0.ipod is not None
+    initial = replace(
+        base,
+        tracks=(
+            replace(
+                t0,
+                track_id=1,
+                title="One",
+                artist="AWOLNATION",
+                album_artist="AWOLNATION",
+                album="Album A",
+                genre="Alt",
+            ),
+        ),
+    )
+    baseline = build_sqlite_databases(
+        initial, database_id=42, checksum=WriteChecksum.NONE
+    )
+    connection = sqlite3.connect(":memory:")
+    connection.deserialize(baseline.library)
+    connection.executescript(
+        "ALTER TABLE artist ADD COLUMN has_non_compilation_tracks INTEGER DEFAULT 0;"
+        "ALTER TABLE artist ADD COLUMN album_count INTEGER DEFAULT 0;"
+        "ALTER TABLE genre_map ADD COLUMN album_artist_count_calc INTEGER DEFAULT 0 NOT NULL;"
+        "UPDATE artist SET has_non_compilation_tracks=1, album_count=1;"
+        "UPDATE genre_map SET album_artist_count_calc=1;"
+    )
+    connection.commit()
+    nano7_library = connection.serialize()
+    connection.close()
+
+    updated = replace(
+        base,
+        tracks=(
+            replace(
+                t0,
+                track_id=1,
+                title="One",
+                artist="AWOLNATION",
+                album_artist="AWOLNATION",
+                album="Album A",
+                genre="Alt",
+            ),
+            replace(
+                t0,
+                track_id=2,
+                title="Two",
+                artist="AWOLNATION",
+                album_artist="AWOLNATION",
+                album="Album B",
+                genre="Alt",
+                ipod=replace(t0.ipod, db_track_id=202),
+            ),
+            replace(
+                t0,
+                track_id=3,
+                title="Three",
+                artist="Arcade Fire",
+                album_artist="Arcade Fire",
+                album="Neon Bible",
+                genre="Alt",
+                ipod=replace(t0.ipod, db_track_id=203),
+            ),
+            replace(
+                t0,
+                track_id=4,
+                title="Four",
+                artist="Billie Eilish",
+                album_artist="Billie Eilish",
+                album="WWAFA",
+                genre="Pop",
+                ipod=replace(t0.ipod, db_track_id=204),
+            ),
+        ),
+    )
+    retained = tuple(
+        SQLiteSource(name, nano7_library if name == "Library.itdb" else data)
+        for name, data in baseline.artifacts()[:-1]
+    )
+    result = build_sqlite_databases(
+        updated, database_id=42, checksum=WriteChecksum.NONE, retained=retained
+    )
+    assert sqlite_rows(
+        result.library,
+        "SELECT name,has_non_compilation_tracks,album_count FROM artist ORDER BY name",
+    ) == (
+        ("AWOLNATION", 1, 2),
+        ("Arcade Fire", 1, 1),
+        ("Billie Eilish", 1, 1),
+    )
+    assert sqlite_rows(
+        result.library,
+        "SELECT genre,artist_count_calc,album_artist_count_calc,album_count_calc FROM genre_map ORDER BY genre",
+    ) == (
+        ("Alt", 2, 2, 3),
+        ("Pop", 1, 1, 1),
+    )
